@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% block title %}Tarjeta de regalo VESTA{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='qr.css') }}">{% endblock %}
+{% block content %}
+<header class="topbar"><a class="brand qr-page-brand" href="{{ url_for('index') }}" aria-label="VESTA — volver al inicio"><img src="{{ url_for('static', filename='images/vesta-logo.svg') }}" alt="VESTA" class="vesta-logo-image"></a><a class="back-link" href="{{ url_for('index') }}">Volver a la tienda ↗</a></header>
+<main class="public-record-page gift-card-public-page">
+  <span class="eyebrow">VESTA GIFT CARD</span>
+  <section class="gift-card-hero {% if gift_card.exhausted %}gift-card-exhausted{% endif %}">
+    <a class="qr-brand-badge" href="{{ url_for('index') }}" aria-label="VESTA"><img src="{{ url_for('static', filename='images/vesta-logo.svg') }}" alt="VESTA" class="vesta-logo-image"></a>
+    <span class="gift-card-eyebrow">UN REGALO PARA ELEGIR TU ESTILO</span>
+    {% if gift_card.exhausted %}
+      <h1>Este QR ya fue usado</h1>
+      <p>La tarjeta alcanzó el límite de personas o agotó su saldo. Ya no se puede aplicar en otra compra.</p>
+      <span class="gift-card-status-label">TARJETA AGOTADA</span>
+    {% elif gift_card.already_used %}
+      <h1>Ya utilizaste esta tarjeta</h1>
+      <p>Tu cuenta ya canjeó su uso. La tarjeta puede seguir disponible para otras personas si aún tiene cupos y saldo.</p>
+    {% elif gift_card.active %}
+      <h1>Tarjeta de regalo</h1>
+      <div class="gift-card-balance">${{ '%.2f'|format(gift_card.balance) }} <small>MXN disponibles</small></div>
+      <p>Saldo inicial: ${{ '%.2f'|format(gift_card.initial_amount) }} MXN</p>
+      <div class="gift-card-stats"><span><strong>{{ gift_card.remaining_uses }}</strong> de {{ gift_card.max_uses }} usos disponibles</span><span><strong>{{ gift_card.uses_count }}</strong> persona(s) ya la usaron</span></div>
+      <span class="gift-card-status-label">TARJETA ACTIVA</span>
+    {% else %}
+      <h1>Tarjeta no disponible</h1><p>Esta tarjeta no está activa.</p>
+    {% endif %}
+  </section>
+  <section class="qr-panel">
+    <a class="qr-brand-badge" href="{{ url_for('index') }}" aria-label="VESTA"><img src="{{ url_for('static', filename='images/vesta-logo.svg') }}" alt="VESTA" class="vesta-logo-image"></a>
+    <div class="qr-panel-copy"><span class="qr-kicker">CÓDIGO DE REGALO</span><h2>Tarjeta VESTA</h2><p>Escanea este código para consultar saldo y cupos. El escaneo no consume un uso; el uso se registra cuando aplicas la tarjeta y confirmas tu compra.</p><strong class="gift-card-code-display">{{ gift_card.code }}</strong>
+      {% if gift_card.active and not gift_card.exhausted and not gift_card.already_used %}<a class="button button-dark gift-card-use-button" href="{{ gift_card.checkout_url }}">Usar en mi compra ↗</a>{% elif gift_card.exhausted %}<strong class="gift-card-used-notice">Este QR ya fue usado</strong>{% endif %}
+    </div>
+    <img class="qr-image" src="{{ gift_card.qr_url }}" alt="Código QR de tarjeta de regalo VESTA">
+  </section>
+</main>
+{% endblock %}

@@ -19,8 +19,10 @@ Proyecto de tienda online en **Python (Flask) + MongoDB Atlas**, con catálogo, 
 - Los QR abren páginas de VESTA publicadas en Render; las fichas se consultan de nuevo en Atlas para mostrar disponibilidad y estado actualizados. El comprobante público no expone domicilio, teléfono ni correo.
 - Ropa normal: compra directa desde la bolsa, con inventario limitado o ilimitado configurable. Ediciones exclusivas: apartado temporal con un cupo máximo de compradores/unidades definido por el administrador.
 - Las ediciones exclusivas usan `exclusive_limit`, `stock` y `reserved`; Atlas valida la disponibilidad de forma atómica para evitar que dos visitantes aparten el mismo último cupo. Cada visitante puede apartar una unidad de cada exclusiva.
-- Panel privado `/admin` para crear, editar, quitar temporalmente y reactivar productos, revisar compras completas (artículos, cantidades, datos de entrega y pago) y cambiar el estado de los pedidos.
-- Los productos e inventario se insertan/actualizan en `products`; los apartados temporales se guardan en `reservations`; los pedidos se guardan en `orders` de MongoDB Atlas.
+- Panel privado `/admin` para crear, editar, quitar temporalmente y reactivar productos; revisar compras; cambiar su estado; y crear tarjetas de regalo con importe, máximo de personas y QR único.
+- Las tarjetas de regalo se guardan en `gift_cards`: cada código tiene saldo compartido, límite de cuentas distintas, número de usos y el historial de pedidos que lo canjearon. El QR abre `/tarjeta/CODIGO`; escanearlo no consume un uso.
+- En checkout el comprador puede validar una tarjeta y descontar su saldo. Cada cuenta puede utilizar el mismo código una sola vez. El servidor descuenta saldo y cupo mediante una actualización atómica para evitar que se exceda el máximo de personas. Si la tarjeta se agota por saldo o cupos, la ficha pública muestra “Este QR ya fue usado”.
+- Los productos e inventario se insertan/actualizan en `products`; los apartados temporales se guardan en `reservations`; los pedidos se guardan en `orders`; las tarjetas de regalo se guardan en `gift_cards` de MongoDB Atlas.
 - Interruptor de modo oscuro/claro para toda la tienda y el panel, con preferencia guardada en el navegador.
 - Pago al recibir habilitado por defecto.
 - Pago con tarjeta opcional mediante Stripe Checkout; necesita configurar las claves de Stripe y un webhook para liberar inventario si la sesión de pago caduca.
@@ -135,6 +137,16 @@ Los apartados exclusivos usan el modelo de cantidad descrito en la actividad: `s
 
 El visitante puede consultar su apartado, ver el contador, cancelar o confirmar. Al cancelar o vencer, Atlas libera el cupo una sola vez y conserva el documento con estado `cancelada` o `vencida`; al confirmar, se descuenta el stock, se crea el pedido y la reserva cambia a `confirmada`. El contador solo informa: el servidor comprueba la fecha real de vencimiento al confirmar. Las operaciones de reservar, liberar y confirmar usan transacciones de MongoDB Atlas.
 
+## Tarjetas de regalo VESTA
+
+Desde Administración → **Tarjetas de regalo**, el administrador puede crear una tarjeta definiendo el importe total en MXN y el máximo de personas que podrán utilizarla. La aplicación genera un código aleatorio y su QR. Solo el endpoint protegido por `admin_required` crea tarjetas nuevas.
+
+El importe funciona como un **saldo total compartido** por todas las personas autorizadas: por ejemplo, una tarjeta de $1,000 MXN para cinco personas tiene $1,000 de saldo en conjunto, no $1,000 para cada una. Cada cuenta de cliente puede canjear el código una sola vez. En checkout se aplica hasta el menor importe entre el saldo disponible y el total del pedido; cualquier diferencia se paga con el método elegido.
+
+Los documentos se guardan en la colección `gift_cards`, con `code`, `initial_amount_cents`, `balance_cents`, `max_uses`, `uses_count`, `uses`, `status`, `created_at` y `updated_at`. El saldo se maneja en centavos enteros para evitar errores de redondeo. El canje utiliza una actualización atómica que exige que el saldo siga disponible, que `uses_count` sea menor que `max_uses` y que la cuenta actual no figure en `uses`.
+
+Escanear el QR solamente consulta `/tarjeta/CODIGO`; no consume un uso. Al confirmar la compra, el servidor registra la cuenta, pedido, importe aplicado y fecha. Cuando se agotan los usos o el saldo llega a cero, la ficha muestra **“Este QR ya fue usado”**. Si un pedido se cancela o falla al iniciar Stripe, el saldo y el cupo canjeado se restauran una sola vez.
+
 ## 6. Código QR y fichas públicas
 
 - Cada tarjeta de producto tiene un acceso compacto con icono QR en la esquina superior de la foto. Abre `/ficha/ID`, una página pública que vuelve a consultar Atlas y muestra la disponibilidad actual. La propia ficha muestra su QR.
@@ -186,10 +198,13 @@ No habilites pagos reales hasta confirmar las URLs, claves y webhooks del entorn
 - `/api/reservations` — crear un apartado temporal (requiere sesión de visitante)
 - `/api/reservations/current` — consultar el apartado y su vencimiento
 - `/api/reservations/cancel` — cancelar y liberar un apartado
+- `POST /api/admin/gift-cards` — crear tarjeta de regalo con QR (solo admin)
+- `POST /api/gift-cards/validate` — validar código para una cuenta cliente iniciada
 - `/ficha/ID` — ficha pública y QR de un producto
 - `/reserva/FOLIO` — estado público de un apartado y su QR
 - `/pedido/FOLIO` — comprobante público de pedido y su QR
-- `/qr/ficha/ID`, `/qr/reserva/FOLIO`, `/qr/pedido/FOLIO` — imágenes PNG de los códigos QR
+- `/tarjeta/CODIGO` — estado público de una tarjeta de regalo y botón para usarla
+- `/qr/ficha/ID`, `/qr/reserva/FOLIO`, `/qr/pedido/FOLIO`, `/qr/tarjeta/CODIGO` — imágenes PNG de los códigos QR
 - `/stripe/webhook` — webhook opcional de Stripe
 
 ## Nota antes de vender

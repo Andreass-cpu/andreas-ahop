@@ -18,7 +18,7 @@
     <div><span>Pedidos registrados</span><strong id="statOrders">{{ orders|length }}</strong></div>
     <div><span>Pedidos por preparar</span><strong id="statPending">{{ orders|selectattr('status','equalto','received')|list|length }}</strong></div>
   </div>
-  <div class="admin-tabs"><button class="admin-tab active" data-tab="products">Productos</button><button class="admin-tab" data-tab="orders">Compras / pedidos</button></div>
+  <div class="admin-tabs"><button class="admin-tab active" data-tab="products">Productos</button><button class="admin-tab" data-tab="orders">Compras / pedidos</button><button class="admin-tab" data-tab="gift-cards">Tarjetas de regalo</button></div>
 
   <section id="adminProducts" class="admin-section">
     <div class="admin-section-heading"><div><h2>Catálogo de productos</h2><p>Añade prendas, cambia precios y existencias o quita productos de la tienda.</p></div><button id="newProductButton" class="button button-dark">+ Nuevo producto</button></div>
@@ -62,14 +62,39 @@
         <td><strong>{{ o.get('number', 'Sin número') }}</strong><small>{{ o.get('created_at', '')[:16].replace('T',' ') }}</small></td>
         <td class="customer-detail"><strong>{{ o.get('customer', {}).get('name', 'Cliente') }}</strong><small>{{ o.get('customer', {}).get('email', '') }}</small><small>Tel. {{ o.get('customer', {}).get('phone', '—') }}</small><small>{{ o.get('customer', {}).get('address', '') }}</small><small>{{ o.get('customer', {}).get('city', '') }}{% if o.get('customer', {}).get('postal_code') %}, CP {{ o.get('customer', {}).get('postal_code') }}{% endif %}</small>{% if o.get('customer', {}).get('notes') %}<details class="order-detail"><summary>Notas de entrega</summary><p>{{ o.get('customer', {}).get('notes') }}</p></details>{% endif %}</td>
         <td><details class="order-detail"><summary>Ver {{ o.get('items', [])|length }} artículo(s)</summary><div class="order-items-detail">{% for item in o.get('items', []) %}<div class="order-line-item">{% if item.get('image') %}<img src="{{ item.get('image') }}" alt="" onerror="this.style.display='none'">{% endif %}<div><strong>{{ item.get('name', 'Producto') }}</strong><small>Cantidad: {{ item.get('quantity', 1) }} · Talla: {{ item.get('size', '—') }} · Color: {{ item.get('color', '—') }}</small><small>${{ '%.2f'|format(item.get('line_total', item.get('price', 0) * item.get('quantity', 1))) }}</small></div></div>{% endfor %}<p class="order-items-subtotal">Subtotal: ${{ '%.2f'|format(o.get('subtotal', 0)) }}{% if o.get('shipping', 0) %} · Envío: ${{ '%.2f'|format(o.get('shipping', 0)) }}{% endif %}</p></div></details></td>
-        <td><strong>${{ '%.2f'|format(o.get('total', 0)) }} MXN</strong></td>
-        <td>{{ 'Tarjeta' if o.get('payment_method') == 'card' else 'Al recibir' }}<small>{{ 'Pagado' if o.get('payment_status') == 'paid' else 'Pendiente' }}</small></td>
+        <td><strong>${{ '%.2f'|format(o.get('total', 0)) }} MXN</strong>{% if o.get('gift_card_discount', 0) > 0 %}<small>Tarjeta VESTA: −${{ '%.2f'|format(o.get('gift_card_discount', 0)) }}</small>{% endif %}</td>
+        <td>{{ 'Tarjeta bancaria' if o.get('payment_method') == 'card' else ('Tarjeta de regalo VESTA' if o.get('payment_method') == 'gift_card' else 'Al recibir') }}<small>{{ 'Pagado' if o.get('payment_status') == 'paid' else 'Pendiente' }}</small></td>
         <td><span class="status-chip status-{{ o.get('status', 'received') }}">{{ {'received':'Recibido','processing':'Preparando','shipped':'Enviado','delivered':'Entregado','cancelled':'Cancelado','pending_payment':'Pago pendiente'}.get(o.get('status', 'received'), o.get('status', 'received')) }}</span></td>
         <td><select class="status-select" data-order-status="{{ o.get('id', '') }}" aria-label="Cambiar estado del pedido {{ o.get('number', 'Sin número') }}"><option value="received" {% if o.get('status', 'received') == 'received' %}selected{% endif %}>Recibido</option><option value="processing" {% if o.get('status', 'received') == 'processing' %}selected{% endif %}>Preparando</option><option value="shipped" {% if o.get('status', 'received') == 'shipped' %}selected{% endif %}>Enviado</option><option value="delivered" {% if o.get('status', 'received') == 'delivered' %}selected{% endif %}>Entregado</option><option value="cancelled" {% if o.get('status', 'received') == 'cancelled' %}selected{% endif %}>Cancelar</option></select></td>
       </tr>
       {% else %}<tr><td colspan="7" class="table-empty">Todavía no hay compras guardadas en Atlas.</td></tr>{% endfor %}
     </tbody></table></div>
     <p class="admin-privacy-note">Esta sección contiene datos personales de clientes. Mantén las credenciales de administración privadas.</p>
+  </section>
+
+  <section id="adminGiftCards" class="admin-section" hidden>
+    <div class="admin-section-heading"><div><h2>Tarjetas de regalo VESTA</h2><p>Crea tarjetas con saldo compartido, un límite de personas y un QR propio. Escanear el QR no consume un uso; utilizarla en checkout sí.</p></div></div>
+    <form id="giftCardForm" class="product-editor gift-card-admin-form">
+      <div class="form-grid">
+        <label class="field">Importe total de la tarjeta (MXN)<input name="amount" type="number" min="1" max="1000000" step="0.01" value="1000" required><small>Es el saldo total que compartirán todas las personas.</small></label>
+        <label class="field">Máximo de personas que pueden usarla<input name="max_uses" type="number" min="1" max="10000" step="1" value="5" required><small>Cada cuenta solo puede utilizar esta tarjeta una vez.</small></label>
+      </div>
+      <div class="editor-actions"><button class="button button-dark" type="submit" id="createGiftCardButton">+ Crear tarjeta y generar QR</button></div>
+      <p class="admin-message" id="giftCardMessage" role="status"></p>
+    </form>
+    <div class="gift-card-admin-heading"><div><h3>Tarjetas creadas</h3><p>El saldo y los usos se actualizan desde MongoDB Atlas.</p></div><span class="gift-card-total-count">{{ gift_cards|length }} tarjeta(s)</span></div>
+    <div class="admin-table-wrap"><table class="admin-table gift-card-table"><thead><tr><th>QR</th><th>Código</th><th>Saldo</th><th>Usos</th><th>Estado</th><th>Ficha pública</th></tr></thead><tbody id="giftCardsTable">
+      {% for card in gift_cards %}
+      <tr>
+        <td><a href="{{ card.qr_url }}" target="_blank" rel="noopener" title="Abrir QR"><img class="admin-gift-qr" src="{{ card.qr_url }}" alt="QR tarjeta VESTA"></a></td>
+        <td><strong>{{ card.code }}</strong><small>Inicial: ${{ '%.2f'|format(card.initial_amount) }} MXN</small></td>
+        <td><strong>${{ '%.2f'|format(card.balance) }} MXN</strong></td>
+        <td>{{ card.uses_count }}/{{ card.max_uses }}<small>{{ card.remaining_uses }} restante(s)</small></td>
+        <td><span class="status-chip {% if card.status == 'agotada' %}status-cancelled{% else %}status-active{% endif %}">{{ 'Agotada' if card.status == 'agotada' else 'Activa' }}</span></td>
+        <td><a class="mini-button" href="{{ card.public_url }}" target="_blank" rel="noopener">Ver tarjeta ↗</a></td>
+      </tr>
+      {% else %}<tr><td colspan="6" class="table-empty">Aún no hay tarjetas. Crea la primera con el formulario.</td></tr>{% endfor %}
+    </tbody></table></div>
   </section>
 </main>
 <script id="productData" type="application/json">{{ products|tojson }}</script>

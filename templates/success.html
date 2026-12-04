@@ -9,7 +9,7 @@
   <h1>{% if order %}Gracias por elegir <em>{{ store_name }}.</em>{% else %}No pudimos verificar tu pago.{% endif %}</h1>
   {% if order %}
     <p>{% if paid %}Tu pago fue confirmado.{% else %}Recibimos tu pedido. Puedes consultar su estado desde el comprobante público.{% endif %}</p>
-    <div class="order-number-card"><span>NÚMERO DE PEDIDO</span><strong>{{ order.get('number', 'VESTA') }}</strong></div>
+    <div class="order-number-card"><span>NÚMERO DE PEDIDO</span><strong>{{ order.get('number', 'VESTA') }}</strong>{% if order.get('gift_card_discount', 0) > 0 %}<small>Tarjeta de regalo VESTA aplicada: −${{ '%.2f'|format(order.get('gift_card_discount', 0)) }} MXN</small><small>Total después del descuento: ${{ '%.2f'|format(order.get('total', 0)) }} MXN</small>{% endif %}</div>
     {% if order.get('qr_url') %}
       <section class="qr-panel">
         <a class="qr-brand-badge" href="{{ url_for('index') }}" aria-label="VESTA, volver a la tienda"><img src="{{ url_for('static', filename='images/vesta-logo.svg') }}" alt="VESTA" class="vesta-logo-image"></a>

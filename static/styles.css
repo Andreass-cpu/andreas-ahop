@@ -57,3 +57,11 @@
 .exclusive-cap-note{margin:0 0 8px;font-size:9px;color:#77796e;line-height:1.5}
 .product-editor .field[hidden]{display:none}
 @media(max-width:720px){.exclusive-collection{padding:62px 16px}.exclusive-explainer{align-items:flex-start;flex-direction:column;gap:6px}}
+
+/* VESTA gift cards: checkout and administration */
+.gift-card-toggle{display:flex;align-items:center;gap:12px;padding:14px 16px;border:1px solid var(--line);background:rgba(255,255,255,.42);cursor:pointer}
+.gift-card-toggle input{width:18px;height:18px;accent-color:var(--olive);flex:0 0 auto}
+.gift-card-toggle span{display:flex;flex-direction:column;gap:4px}.gift-card-toggle strong{font-size:11px}.gift-card-toggle small{font-size:9px;color:var(--muted)}
+.gift-card-fields{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:end;margin-top:12px;padding:15px;background:#f0eee6;border:1px solid var(--line)}
+.gift-card-fields[hidden]{display:none}.gift-card-fields .field{margin:0}.gift-card-fields input{text-transform:uppercase;letter-spacing:.06em}.gift-card-apply{min-height:42px;white-space:nowrap}.gift-card-message{grid-column:1/-1;margin:0;font-size:10px;color:#98533d}.gift-card-message.is-success{color:#486b43}.gift-card-discount-line{color:#557747}.gift-card-admin-form{margin-bottom:32px}.gift-card-admin-heading{display:flex;justify-content:space-between;align-items:end;margin:28px 0 14px}.gift-card-admin-heading h3{font:500 22px var(--serif);margin:0}.gift-card-admin-heading p{font-size:10px;color:var(--muted);margin:4px 0 0}.gift-card-total-count{font-size:10px;color:var(--muted)}.admin-gift-qr{display:block;width:68px;height:68px;object-fit:contain;background:#fff;padding:4px;border-radius:8px}.gift-card-table td{vertical-align:middle}.gift-card-table td small{display:block;color:var(--muted);margin-top:4px;font-size:9px}
+@media(max-width:720px){.gift-card-fields{grid-template-columns:1fr}.gift-card-apply{width:100%}.gift-card-admin-heading{align-items:flex-start;gap:8px;flex-direction:column}}

@@ -69,3 +69,32 @@ PRUEBAS A REALIZAR DESPUÉS DEL DEPLOY
 4. Comprar una prenda normal y abrir /pedido/FOLIO; debe mostrar los artículos y el total.
 5. Escanear el QR del recibo: debe abrir el mismo comprobante público.
 6. Probar atrás/adelante en móvil y escritorio; al volver al catálogo, la disponibilidad se actualiza en segundo plano.
+
+
+TARJETAS DE REGALO VESTA
+- Administración tiene una pestaña Tarjetas de regalo: define importe total (MXN) y máximo de personas; el sistema crea un código aleatorio y su QR. Solo administración puede crear tarjetas.
+- La colección de Atlas es gift_cards. Guarda initial_amount_cents, balance_cents, max_uses, uses_count, uses, status y fechas. El saldo se guarda en centavos enteros.
+- El saldo es compartido entre todas las personas (por ejemplo, $1,000 MXN total para 5 personas); cada cuenta puede usar la tarjeta una vez.
+- En checkout se puede activar “Sí, quiero usar una tarjeta de regalo”, validar el código y aplicar saldo al total. Si el saldo no cubre todo, el cliente paga la diferencia con el método elegido.
+- El QR abre /tarjeta/CODIGO. Escanear no consume cupo; confirmar el pedido sí. Al llegar al máximo de usos o saldo cero, la ficha muestra “Este QR ya fue usado”.
+- El canje de saldo y cupo es atómico para impedir que se exceda el número de personas. Si falla la creación del pedido o se cancela el proceso de Stripe, se devuelve el uso y saldo.
+
+PRUEBA DE TARJETA DE REGALO DESPUÉS DEL DEPLOY
+1. En /admin abre Tarjetas de regalo. Crea una tarjeta de $1,000 MXN para 2 personas.
+2. Abre el QR y verifica la ficha pública. Comprueba que muestra saldo de $1,000 y 2 usos disponibles. Escanear no debe reducirlos.
+3. Inicia sesión con una cuenta cliente, agrégala al checkout y aplica la tarjeta. El resumen debe mostrar el descuento. Confirma la compra.
+4. En Atlas revisa gift_cards: balance_cents, uses_count y uses deben actualizarse; orders debe registrar el descuento.
+5. Intenta usarla otra vez con la misma cuenta: debe rechazarse.
+6. Usa el otro cupo desde otra cuenta. Cuando se agote el límite, vuelve a escanear: la ficha debe decir “Este QR ya fue usado”.
+7. Prueba dos cuentas intentando usar el último cupo simultáneamente: solo una debe confirmarlo.
+8. Si Stripe está configurado, cancela un pago después de aplicar la tarjeta y confirma que se restaura su saldo y uso.
+
+
+TARJETAS DE REGALO VESTA
+- El administrador crea tarjetas desde Administración > Tarjetas de regalo, con importe total y máximo de cuentas/personas.
+- Cada tarjeta recibe un código aleatorio y QR público. Escanear solo consulta; el uso se consume al confirmar una compra.
+- El saldo es compartido entre todos los usos; cada cuenta puede utilizar el código una vez.
+- Checkout permite indicar si se tiene tarjeta, validar el código y descontar el saldo del total. Si se marca que sí, es obligatorio escribir y validar el código.
+- Atlas guarda tarjetas en gift_cards y registra el cliente, pedido, monto aplicado y fecha por uso. La actualización es atómica.
+- Cuando se termina el saldo o todos los usos, la página QR muestra “Este QR ya fue usado”.
+- Probar dos cuentas diferentes contra una tarjeta de importe y cupo pequeños, y probar la misma cuenta dos veces.

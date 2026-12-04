@@ -3,6 +3,7 @@ import hmac
 import io
 import os
 import re
+import secrets
 import threading
 import uuid
 from urllib.parse import urlsplit
@@ -51,6 +52,8 @@ _seed_products_ready = False
 _seed_products_lock = threading.Lock()
 _reservation_indexes_ready = False
 _reservation_indexes_lock = threading.Lock()
+_gift_card_indexes_ready = False
+_gift_card_indexes_lock = threading.Lock()
 
 SEED_PRODUCTS = [
     {"name": "Chaqueta urbana", "category": "Mujer", "description": "Chaqueta ligera de corte relajado para elevar cualquier look diario.", "price": 899, "sizes": ["XS", "S", "M", "L"], "colors": ["Negro", "Arena"], "image": "https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=900&q=85", "stock": 14},
@@ -429,6 +432,173 @@ def qr_png_bytes(target_url):
     return output
 
 
+GIFT_CARD_CODE_RE = re.compile(r"^VESTA-(?:[A-F0-9]{4}-){5}[A-F0-9]{4}$")
+
+
+def normalize_gift_card_code(value):
+    code = re.sub(r"\s+", "", str(value or "")).upper()
+    return code if GIFT_CARD_CODE_RE.fullmatch(code) else ""
+
+
+def ensure_gift_card_indexes(db):
+    """Create a unique gift-card code index once per worker."""
+    global _gift_card_indexes_ready
+    if _gift_card_indexes_ready:
+        return
+    with _gift_card_indexes_lock:
+        if _gift_card_indexes_ready:
+            return
+        db.gift_cards.create_index("code", unique=True)
+        db.gift_cards.create_index([("status", 1), ("created_at", -1)])
+        _gift_card_indexes_ready = True
+
+
+def gift_card_is_exhausted(card):
+    return (
+        card.get("status") in ("agotada", "exhausted", "desactivada")
+        or int(card.get("uses_count", 0)) >= int(card.get("max_uses", 0))
+        or int(card.get("balance_cents", 0)) <= 0
+    )
+
+
+def gift_card_admin_view(card):
+    exhausted = gift_card_is_exhausted(card)
+    created = card.get("created_at")
+    return {
+        "id": str(card.get("_id", "")),
+        "code": card.get("code", ""),
+        "initial_amount": round(int(card.get("initial_amount_cents", 0)) / 100, 2),
+        "balance": round(int(card.get("balance_cents", 0)) / 100, 2),
+        "max_uses": int(card.get("max_uses", 0)),
+        "uses_count": int(card.get("uses_count", 0)),
+        "remaining_uses": max(0, int(card.get("max_uses", 0)) - int(card.get("uses_count", 0))),
+        "status": "agotada" if exhausted else card.get("status", "activa"),
+        "created_at": created.isoformat() if hasattr(created, "isoformat") else str(created or ""),
+    }
+
+
+def inspect_gift_card(db, code, customer_id=None):
+    normalized = normalize_gift_card_code(code)
+    if not normalized:
+        raise ValueError("Escribe un código de tarjeta VESTA válido.")
+    card = db.gift_cards.find_one({"code": normalized})
+    if not card:
+        raise ValueError("No encontramos esa tarjeta de regalo.")
+    if gift_card_is_exhausted(card):
+        raise ValueError("Este QR ya fue usado. La tarjeta agotó sus usos o su saldo.")
+    if card.get("status") != "activa":
+        raise ValueError("Esta tarjeta de regalo ya no está activa.")
+    if customer_id and any(str(use.get("customer_id")) == str(customer_id) for use in card.get("uses", [])):
+        raise ValueError("Tu cuenta ya utilizó esta tarjeta de regalo.")
+    return card
+
+
+def redeem_gift_card(db, code, customer_id, order_number, total_cents):
+    """Atomically consume one person slot and part/all of the shared gift balance."""
+    normalized = normalize_gift_card_code(code)
+    card = inspect_gift_card(db, normalized, customer_id)
+    amount_cents = min(int(card.get("balance_cents", 0)), int(total_cents))
+    if amount_cents <= 0:
+        raise ValueError("El total de tu compra no permite aplicar esta tarjeta.")
+    now = utcnow()
+    use_record = {
+        "customer_id": str(customer_id),
+        "order_number": str(order_number),
+        "amount_cents": amount_cents,
+        "redeemed_at": now,
+    }
+    # The query and update are a single atomic document operation. Two simultaneous
+    # customers cannot consume the same last slot or the same remaining balance.
+    updated = db.gift_cards.find_one_and_update(
+        {
+            "_id": card["_id"],
+            "status": "activa",
+            "balance_cents": {"$gte": amount_cents},
+            "uses_count": {"$lt": int(card.get("max_uses", 0))},
+            "uses.customer_id": {"$ne": str(customer_id)},
+        },
+        {
+            "$inc": {"balance_cents": -amount_cents, "uses_count": 1},
+            "$push": {"uses": use_record},
+            "$set": {"updated_at": now},
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise ValueError("Esta tarjeta acaba de ser utilizada por otra persona o ya no tiene saldo/cupos.")
+    if gift_card_is_exhausted(updated):
+        db.gift_cards.update_one(
+            {"_id": updated["_id"], "status": "activa", "$or": [
+                {"balance_cents": {"$lte": 0}},
+                {"$expr": {"$gte": ["$uses_count", "$max_uses"]}},
+            ]},
+            {"$set": {"status": "agotada", "updated_at": now}},
+        )
+    return {
+        "gift_card_id": str(card["_id"]),
+        "code": normalized,
+        "amount_cents": amount_cents,
+        "amount": round(amount_cents / 100, 2),
+    }
+
+
+def rollback_gift_card_redemption(db, redemption):
+    """Undo a just-created use if the order could not be created."""
+    if not redemption:
+        return
+    try:
+        db.gift_cards.update_one(
+            {"_id": ObjectId(redemption["gift_card_id"]), "uses.order_number": redemption["order_number"]},
+            {
+                "$inc": {"balance_cents": int(redemption["amount_cents"]), "uses_count": -1},
+                "$pull": {"uses": {"order_number": redemption["order_number"]}},
+                "$set": {"status": "activa", "updated_at": utcnow()},
+            },
+        )
+    except Exception:
+        app.logger.exception("No se pudo revertir el uso de la tarjeta de regalo")
+
+
+def restore_gift_card_for_order(db, order):
+    """Restore gift credit exactly once, atomically with the order refund marker."""
+    if not order or not order.get("gift_card_id") or order.get("gift_card_refunded"):
+        return False
+    now = utcnow()
+    def operation(mongo_session):
+        current = db.orders.find_one(
+            {"_id": order["_id"], "gift_card_refunded": {"$ne": True}},
+            session=mongo_session,
+        )
+        if not current:
+            return False
+        restored = db.gift_cards.update_one(
+            {"_id": ObjectId(current["gift_card_id"]), "uses.order_number": current.get("number")},
+            {
+                "$inc": {
+                    "balance_cents": int(current.get("gift_card_discount_cents", 0)),
+                    "uses_count": -1,
+                },
+                "$pull": {"uses": {"order_number": current.get("number")}},
+                "$set": {"status": "activa", "updated_at": now},
+            },
+            session=mongo_session,
+        )
+        if not restored.matched_count:
+            return False
+        db.orders.update_one(
+            {"_id": current["_id"], "gift_card_refunded": {"$ne": True}},
+            {"$set": {"gift_card_refunded": True, "updated_at": now}},
+            session=mongo_session,
+        )
+        return True
+    try:
+        with db.client.start_session() as mongo_session:
+            return mongo_session.with_transaction(operation)
+    except Exception:
+        app.logger.exception("No se pudo devolver el saldo de la tarjeta de regalo")
+        return False
+
+
 def ensure_reservation_indexes(db):
     """Migrate legacy reservation labels and create indexes once per worker."""
     global _reservation_indexes_ready
@@ -668,6 +838,9 @@ def sanitize_order(order):
         "subtotal": float(order.get("subtotal", 0)),
         "shipping": float(order.get("shipping", 0)),
         "total": float(order.get("total", 0)),
+        "total_before_gift": float(order.get("total_before_gift", order.get("total", 0))),
+        "gift_card_discount": float(order.get("gift_card_discount", 0)),
+        "gift_card_code_last4": order.get("gift_card_code_last4", ""),
         "payment_method": order.get("payment_method", "cod"),
         "payment_status": order.get("payment_status", "unpaid"),
         "status": order.get("status", "received"),
@@ -688,7 +861,7 @@ def tune_navigation_cache(response):
         response.headers["Vary"] = "Cookie"
     elif request.method == "GET" and request.endpoint in {
         "checkout", "customer_login", "customer_register", "customer_dashboard",
-        "admin_dashboard", "public_order", "public_reservation", "order_success",
+        "admin_dashboard", "public_order", "public_reservation", "public_gift_card", "order_success",
         "checkout_success",
     }:
         response.headers["Cache-Control"] = "private, no-cache, must-revalidate"
@@ -886,7 +1059,11 @@ def public_order(order_number):
             "number": order.get("number", order_number),
             "status": order.get("status", "received"),
             "payment_status": order.get("payment_status", "unpaid"),
+            "payment_method": order.get("payment_method", "cod"),
             "items": order.get("items", []),
+            "subtotal": float(order.get("subtotal", 0)),
+            "shipping": float(order.get("shipping", 0)),
+            "gift_card_discount": float(order.get("gift_card_discount", 0)),
             "total": float(order.get("total", 0)),
             "created_at": order.get("created_at").isoformat() if hasattr(order.get("created_at"), "isoformat") else "",
         }
@@ -905,6 +1082,43 @@ def public_order(order_number):
         ), 503
 
 
+@app.get("/tarjeta/<code>")
+def public_gift_card(code):
+    if not GIFT_CARD_CODE_RE.fullmatch(code):
+        abort(404)
+    try:
+        db = get_db()
+        ensure_gift_card_indexes(db)
+        card = db.gift_cards.find_one({"code": code})
+        if not card:
+            abort(404)
+        exhausted = gift_card_is_exhausted(card)
+        customer_id = str(session.get("customer_id", ""))
+        already_used = bool(customer_id) and any(
+            str(use.get("customer_id")) == customer_id for use in card.get("uses", [])
+        )
+        public_card = {
+            "code": code,
+            "initial_amount": round(int(card.get("initial_amount_cents", 0)) / 100, 2),
+            "balance": round(int(card.get("balance_cents", 0)) / 100, 2),
+            "max_uses": int(card.get("max_uses", 0)),
+            "uses_count": int(card.get("uses_count", 0)),
+            "remaining_uses": max(0, int(card.get("max_uses", 0)) - int(card.get("uses_count", 0))),
+            "exhausted": exhausted,
+            "already_used": already_used,
+            "active": card.get("status") == "activa" and not exhausted,
+            "qr_url": url_for("qr_image", kind="tarjeta", identifier=code),
+            "checkout_url": url_for("checkout", gift_code=code),
+        }
+        return render_template("public_gift_card.html", gift_card=public_card)
+    except (RuntimeError, PyMongoError):
+        app.logger.exception("No se pudo consultar tarjeta de regalo")
+        return render_template(
+            "public_qr_error.html", title="No pudimos consultar esta tarjeta",
+            message="La tarjeta y sus usos se consultan en MongoDB Atlas. Revisa la conexión e inténtalo de nuevo.",
+        ), 503
+
+
 @app.get("/qr/<kind>/<identifier>")
 def qr_image(kind, identifier):
     """Render a QR without a database round-trip; its destination reads current Atlas data."""
@@ -914,6 +1128,8 @@ def qr_image(kind, identifier):
         target_url = public_url_for("public_reservation", reservation_id=identifier)
     elif kind == "pedido" and re.fullmatch(r"[A-Za-z0-9-]{4,80}", identifier):
         target_url = public_url_for("public_order", order_number=identifier)
+    elif kind == "tarjeta" and GIFT_CARD_CODE_RE.fullmatch(identifier):
+        target_url = public_url_for("public_gift_card", code=identifier)
     else:
         abort(404)
 
@@ -930,12 +1146,41 @@ def qr_image(kind, identifier):
 @app.get("/checkout")
 def checkout():
     customer_id = str(session.get("customer_id", ""))
+    gift_code = normalize_gift_card_code(request.args.get("gift_code", ""))
     if not ObjectId.is_valid(customer_id):
         flash("Inicia sesión o crea una cuenta para finalizar tu compra.", "error")
-        return redirect(url_for("customer_login", next=url_for("checkout")))
+        next_url = url_for("checkout", gift_code=gift_code) if gift_code else url_for("checkout")
+        return redirect(url_for("customer_login", next=next_url))
     if not MONGODB_URI:
         flash("Configura MongoDB Atlas en .env antes de realizar pedidos.", "error")
-    return render_template("checkout.html")
+    return render_template("checkout.html", gift_code=gift_code)
+
+
+@app.post("/api/gift-cards/validate")
+def api_validate_gift_card():
+    customer_id = str(session.get("customer_id", ""))
+    if not ObjectId.is_valid(customer_id):
+        data = request.get_json(silent=True) or {}
+        code = normalize_gift_card_code(data.get("code", ""))
+        next_url = url_for("checkout", gift_code=code) if code else url_for("checkout")
+        return jsonify({"error": "Inicia sesión para usar una tarjeta de regalo.", "login_required": True, "login_url": url_for("customer_login", next=next_url)}), 401
+    data = request.get_json(silent=True) or {}
+    try:
+        db = get_db()
+        ensure_gift_card_indexes(db)
+        card = inspect_gift_card(db, data.get("code", ""), customer_id)
+        return jsonify({
+            "ok": True,
+            "balance": round(int(card.get("balance_cents", 0)) / 100, 2),
+            "remaining_uses": max(0, int(card.get("max_uses", 0)) - int(card.get("uses_count", 0))),
+            "max_uses": int(card.get("max_uses", 0)),
+            "message": "Tarjeta válida. El descuento final se confirma al crear el pedido.",
+        })
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except (RuntimeError, PyMongoError):
+        app.logger.exception("No se pudo validar tarjeta de regalo")
+        return jsonify({"error": "No se pudo consultar la tarjeta en MongoDB Atlas."}), 503
 
 
 @app.post("/api/checkout")
@@ -960,8 +1205,9 @@ def api_checkout():
         return jsonify({"error": "Escribe un correo electrónico válido."}), 400
     if payment_method not in ("cod", "card"):
         return jsonify({"error": "Método de pago no válido."}), 400
-    if payment_method == "card" and not STRIPE_SECRET_KEY:
-        return jsonify({"error": "El pago con tarjeta aún no está configurado. Configura STRIPE_SECRET_KEY en Render o elige pago al recibir."}), 400
+    gift_card_code = normalize_gift_card_code(data.get("gift_card_code", ""))
+    if data.get("gift_card_code") and not gift_card_code:
+        return jsonify({"error": "El código de tarjeta de regalo no tiene un formato válido."}), 400
 
     reserved_checkout = bool(reservation_id)
     if reserved_checkout and reservation_id != session.get("reservation_id"):
@@ -1018,17 +1264,20 @@ def api_checkout():
             detail_items.append({"product_id": item["product_id"], "name": product["name"], "image": product.get("image", ""), "price": price, "quantity": item["quantity"], "size": item["size"], "color": item["color"], "product_type": actual_type, "line_total": line_total})
         subtotal = round(subtotal, 2)
         shipping = 0 if subtotal >= 1500 else 99
-        total = round(subtotal + shipping, 2)
+        total_before_gift = round(subtotal + shipping, 2)
         now = utcnow()
         order = {
             "_id": ObjectId(),
             "number": f"VST-{now.strftime('%y%m%d')}-{str(ObjectId())[-6:].upper()}",
             "customer": {key: str(customer.get(key, "")).strip()[:200] for key in required.keys()} | {"postal_code": str(customer.get("postal_code", "")).strip()[:30], "notes": str(customer.get("notes", "")).strip()[:500]},
-            "customer_account_id": session.get("customer_id") if ObjectId.is_valid(str(session.get("customer_id", ""))) else None,
+            "customer_account_id": session.get("customer_id"),
             "items": detail_items,
             "subtotal": subtotal,
             "shipping": shipping,
-            "total": total,
+            "total_before_gift": total_before_gift,
+            "gift_card_discount": 0.0,
+            "gift_card_discount_cents": 0,
+            "total": total_before_gift,
             "currency": CURRENCY,
             "payment_method": payment_method,
             "payment_status": "unpaid" if payment_method == "cod" else "pending",
@@ -1037,33 +1286,73 @@ def api_checkout():
             "created_at": now,
             "updated_at": now,
         }
-        if reserved_checkout:
+
+        gift_redemption = None
+        if gift_card_code:
             try:
-                inserted_id, stock_items = confirm_reservation_and_insert_order(db, reservation_id, order)
+                ensure_gift_card_indexes(db)
+                gift_redemption = redeem_gift_card(
+                    db, gift_card_code, customer_id, order["number"], int(round(total_before_gift * 100))
+                )
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 409
-            session.pop("reservation_id", None)
-        else:
-            stock_items = reserve_stock(db, clean_items)
-            if stock_items is None:
-                return jsonify({"error": "No hay suficiente inventario para uno de los artículos. Revisa las cantidades."}), 409
-            order["stock_items"] = stock_items
-            try:
-                db.orders.insert_one(order)
-                inserted_id = order["_id"]
-            except Exception:
-                release_stock(db, stock_items)
-                raise
+            discount_cents = int(gift_redemption["amount_cents"])
+            order.update({
+                "gift_card_id": gift_redemption["gift_card_id"],
+                "gift_card_code_last4": gift_redemption["code"][-4:],
+                "gift_card_discount_cents": discount_cents,
+                "gift_card_discount": round(discount_cents / 100, 2),
+                "total": round(max(0, total_before_gift - discount_cents / 100), 2),
+                "gift_card_refunded": False,
+            })
 
-        if payment_method == "card":
+        # A completely gift-card-paid order is immediately received; no Stripe or
+        # cash collection is needed when the remaining balance is zero.
+        due_cents = int(round(order["total"] * 100))
+        if payment_method == "card" and due_cents > 0 and not STRIPE_SECRET_KEY:
+            rollback_gift_card_redemption(db, gift_redemption | {"order_number": order["number"]} if gift_redemption else None)
+            return jsonify({"error": "El pago con tarjeta aún no está configurado. Elige pago al recibir o configura Stripe."}), 400
+        if due_cents == 0 and gift_redemption:
+            order["payment_method"] = "gift_card"
+            order["payment_status"] = "paid"
+            order["status"] = "received"
+
+        stock_items = []
+        try:
+            if reserved_checkout:
+                inserted_id, stock_items = confirm_reservation_and_insert_order(db, reservation_id, order)
+                session.pop("reservation_id", None)
+            else:
+                stock_items = reserve_stock(db, clean_items)
+                if stock_items is None:
+                    rollback_gift_card_redemption(db, gift_redemption | {"order_number": order["number"]} if gift_redemption else None)
+                    return jsonify({"error": "No hay suficiente inventario para uno de los artículos. Revisa las cantidades."}), 409
+                order["stock_items"] = stock_items
+                try:
+                    db.orders.insert_one(order)
+                    inserted_id = order["_id"]
+                except Exception:
+                    release_stock(db, stock_items)
+                    raise
+        except ValueError as exc:
+            rollback_gift_card_redemption(db, gift_redemption | {"order_number": order["number"]} if gift_redemption else None)
+            return jsonify({"error": str(exc)}), 409
+        except Exception:
+            rollback_gift_card_redemption(db, gift_redemption | {"order_number": order["number"]} if gift_redemption else None)
+            raise
+
+        if payment_method == "card" and due_cents > 0:
             try:
                 import stripe
                 stripe.api_key = STRIPE_SECRET_KEY
-                line_items = []
-                for item in detail_items:
-                    line_items.append({"price_data": {"currency": CURRENCY, "product_data": {"name": item["name"], "description": f"Talla: {item['size']} · Color: {item['color']}"}, "unit_amount": int(round(item["price"] * 100))}, "quantity": item["quantity"]})
-                if shipping > 0:
-                    line_items.append({"price_data": {"currency": CURRENCY, "product_data": {"name": "Envío"}, "unit_amount": int(round(shipping * 100))}, "quantity": 1})
+                line_items = [{
+                    "price_data": {
+                        "currency": CURRENCY,
+                        "product_data": {"name": f"Saldo pendiente del pedido VESTA {order['number']}", "description": "Importe después de aplicar la tarjeta de regalo VESTA"},
+                        "unit_amount": due_cents,
+                    },
+                    "quantity": 1,
+                }]
                 checkout_session = stripe.checkout.Session.create(
                     mode="payment", payment_method_types=["card"], line_items=line_items,
                     success_url=url_for("checkout_success", _external=True) + "?session_id={CHECKOUT_SESSION_ID}",
@@ -1074,9 +1363,10 @@ def api_checkout():
                 return jsonify({"redirect_url": checkout_session.url, "order_number": order["number"]})
             except Exception:
                 release_stock(db, stock_items)
+                restore_gift_card_for_order(db, db.orders.find_one({"_id": inserted_id}))
                 db.orders.update_one({"_id": inserted_id}, {"$set": {"status": "cancelled", "stock_released": True, "updated_at": utcnow()}})
                 app.logger.exception("No se pudo iniciar checkout de Stripe")
-                return jsonify({"error": "No pudimos iniciar el pago con tarjeta. Revisa la configuración de Stripe o elige pago al recibir."}), 502
+                return jsonify({"error": "No pudimos iniciar el pago con tarjeta. La tarjeta de regalo fue liberada para que puedas intentarlo nuevamente."}), 502
         return jsonify({"ok": True, "order_number": order["number"], "redirect_url": url_for("order_success", order_number=order["number"])})
     except (RuntimeError, PyMongoError) as exc:
         app.logger.exception("No se pudo crear el pedido")
@@ -1118,6 +1408,7 @@ def checkout_cancel():
             order = db.orders.find_one({"_id": ObjectId(order_id), "status": "pending_payment", "stock_released": False})
             if order:
                 release_stock(db, order.get("stock_items", []))
+                restore_gift_card_for_order(db, order)
                 db.orders.update_one({"_id": order["_id"]}, {"$set": {"status": "cancelled", "stock_released": True, "updated_at": utcnow()}})
     except Exception:
         app.logger.exception("No se pudo cancelar reserva de inventario")
@@ -1148,6 +1439,7 @@ def stripe_webhook():
                     order = db.orders.find_one({"_id": ObjectId(order_id), "status": "pending_payment", "stock_released": False})
                     if order:
                         release_stock(db, order.get("stock_items", []))
+                        restore_gift_card_for_order(db, order)
                         db.orders.update_one({"_id": order["_id"]}, {"$set": {"status": "cancelled", "stock_released": True, "updated_at": utcnow()}})
         return jsonify({"received": True})
     except Exception as exc:
@@ -1349,11 +1641,68 @@ def admin_dashboard():
         expire_due_reservations(db)
         products = [json_product(p) for p in db.products.find({}).sort("created_at", -1)]
         orders = [sanitize_order(o) for o in db.orders.find({}).sort("created_at", -1).limit(100)]
+        ensure_gift_card_indexes(db)
+        gift_cards = []
+        for card_doc in db.gift_cards.find({}).sort("created_at", -1).limit(100):
+            card_view = gift_card_admin_view(card_doc)
+            card_view["public_url"] = url_for("public_gift_card", code=card_view["code"])
+            card_view["qr_url"] = url_for("qr_image", kind="tarjeta", identifier=card_view["code"])
+            gift_cards.append(card_view)
     except Exception as exc:
         app.logger.exception("No se pudo cargar administración")
-        products, orders = [], []
+        products, orders, gift_cards = [], [], []
         db_error = "No se pudo conectar con MongoDB. Revisa MONGODB_URI."
-    return render_template("admin.html", products=products, orders=orders, db_error=db_error)
+    return render_template("admin.html", products=products, orders=orders, gift_cards=gift_cards, db_error=db_error)
+
+
+@app.post("/api/admin/gift-cards")
+@admin_required
+def api_admin_create_gift_card():
+    data = request.get_json(silent=True) or {}
+    try:
+        amount = float(data.get("amount", 0))
+        max_uses_number = float(data.get("max_uses", 0))
+        if not max_uses_number.is_integer():
+            return jsonify({"error": "El límite de personas debe ser un número entero."}), 400
+        max_uses = int(max_uses_number)
+        if not (1 <= amount <= 1000000):
+            return jsonify({"error": "El importe debe estar entre $1 y $1,000,000 MXN."}), 400
+        if not (1 <= max_uses <= 10000):
+            return jsonify({"error": "El límite debe estar entre 1 y 10,000 personas."}), 400
+        amount_cents = int(round(amount * 100))
+        db = get_db()
+        ensure_gift_card_indexes(db)
+        now = utcnow()
+        for _ in range(5):
+            raw = secrets.token_hex(12).upper()
+            code = "VESTA-" + "-".join(raw[index:index + 4] for index in range(0, len(raw), 4))
+            card = {
+                "code": code,
+                "initial_amount_cents": amount_cents,
+                "balance_cents": amount_cents,
+                "max_uses": max_uses,
+                "uses_count": 0,
+                "uses": [],
+                "status": "activa",
+                "created_at": now,
+                "updated_at": now,
+                "created_by": session.get("admin_user", ADMIN_USERNAME),
+            }
+            try:
+                result = db.gift_cards.insert_one(card)
+                card["_id"] = result.inserted_id
+                view = gift_card_admin_view(card)
+                view["public_url"] = public_url_for("public_gift_card", code=code)
+                view["qr_url"] = url_for("qr_image", kind="tarjeta", identifier=code)
+                return jsonify({"ok": True, "gift_card": view}), 201
+            except DuplicateKeyError:
+                continue
+        return jsonify({"error": "No se pudo generar un código único. Inténtalo otra vez."}), 503
+    except (TypeError, ValueError):
+        return jsonify({"error": "Escribe un importe y un límite de personas válidos."}), 400
+    except (RuntimeError, PyMongoError):
+        app.logger.exception("No se pudo crear tarjeta de regalo")
+        return jsonify({"error": "No se pudo guardar la tarjeta en MongoDB Atlas."}), 503
 
 
 @app.get("/api/admin/orders")
@@ -1381,9 +1730,13 @@ def api_admin_update_order(order_id):
         order = db.orders.find_one({"_id": ObjectId(order_id)})
         if not order:
             return jsonify({"error": "No encontramos ese pedido."}), 404
-        if status == "cancelled" and order.get("payment_status") != "paid" and not order.get("stock_released", False):
-            release_stock(db, order.get("stock_items", []))
-            db.orders.update_one({"_id": order["_id"]}, {"$set": {"stock_released": True}})
+        if status == "cancelled":
+            fully_gift_paid = order.get("payment_method") == "gift_card"
+            if (order.get("payment_status") != "paid" or fully_gift_paid) and not order.get("stock_released", False):
+                release_stock(db, order.get("stock_items", []))
+                db.orders.update_one({"_id": order["_id"]}, {"$set": {"stock_released": True}})
+            if order.get("payment_status") != "paid" or fully_gift_paid:
+                restore_gift_card_for_order(db, order)
         db.orders.update_one({"_id": order["_id"]}, {"$set": {"status": status, "updated_at": utcnow()}})
         return jsonify({"ok": True})
     except Exception:

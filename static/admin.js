@@ -8,13 +8,23 @@
   };
 
   const tabs = document.querySelectorAll('[data-tab]');
-  const productsSection = document.getElementById('adminProducts');
-  const ordersSection = document.getElementById('adminOrders');
+  const sectionByTab = {
+    products: document.getElementById('adminProducts'),
+    orders: document.getElementById('adminOrders'),
+    'gift-cards': document.getElementById('adminGiftCards')
+  };
+  const activateTab = key => {
+    tabs.forEach(item => item.classList.toggle('active', item.dataset.tab === key));
+    Object.entries(sectionByTab).forEach(([name, section]) => {
+      if (section) section.hidden = key !== name;
+    });
+  };
   tabs.forEach(tab => tab.addEventListener('click', () => {
-    tabs.forEach(item => item.classList.toggle('active', item === tab));
-    productsSection.hidden = tab.dataset.tab !== 'products';
-    ordersSection.hidden = tab.dataset.tab !== 'orders';
+    activateTab(tab.dataset.tab);
+    if (tab.dataset.tab === 'gift-cards') history.replaceState(null, '', '#gift-cards');
+    else history.replaceState(null, '', location.pathname);
   }));
+  if (location.hash === '#gift-cards') activateTab('gift-cards');
 
   const form = document.getElementById('productForm');
   const msg = document.getElementById('productMessage');
@@ -170,4 +180,31 @@
     }
   });
   document.getElementById('refreshOrders')?.addEventListener('click', () => location.reload());
+
+  const giftForm = document.getElementById('giftCardForm');
+  const giftMessage = document.getElementById('giftCardMessage');
+  giftForm?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = document.getElementById('createGiftCardButton');
+    const data = new FormData(giftForm);
+    giftMessage.textContent = 'Creando tarjeta y guardando en MongoDB Atlas…';
+    button.disabled = true;
+    try {
+      const response = await fetch('/api/admin/gift-cards', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({amount: Number(data.get('amount')), max_uses: Number(data.get('max_uses'))})
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'No se pudo crear la tarjeta.');
+      const card = result.gift_card;
+      giftMessage.innerHTML = `Tarjeta creada: <strong>${card.code}</strong>. El QR ya está guardado y listo para abrir.`;
+      toast('Tarjeta de regalo VESTA creada.');
+      setTimeout(() => { location.hash = '#gift-cards'; location.reload(); }, 900);
+    } catch (error) {
+      giftMessage.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
 })();
